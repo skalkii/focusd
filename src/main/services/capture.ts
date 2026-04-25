@@ -1,9 +1,9 @@
 import { connect, type ChannelConfig } from 'videodb';
 import { CaptureClient } from 'videodb/capture';
-import type { Settings } from '../../shared/types';
+import type { Settings, PermissionStatus } from '../../shared/types';
 import { getConfig, getIndexingPrompt } from './config';
 import { log, warn, error } from './logger';
-import { app } from 'electron';
+import { app, systemPreferences } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
@@ -203,12 +203,26 @@ export class CaptureService {
     });
 
     // 4. Permissions
+    // Check OS-level mic status BEFORE asking the binary to request it. The
+    // recorder binary tracks denied permission requests and refuses
+    // startCapture later if any were denied, so we must avoid asking the
+    // binary to request a permission that's already denied at the OS level.
+    const initialMicStatus = process.platform === 'darwin'
+      ? (systemPreferences.getMediaAccessStatus('microphone') as PermissionStatus)
+      : 'granted';
+    const askForMic = settings.recordMic
+      && initialMicStatus !== 'denied'
+      && initialMicStatus !== 'restricted';
+
     log(TAG, 'Requesting permissions (this triggers binary start)...');
-    try {
-      await this.client.requestPermission('microphone');
-      log(TAG, 'Microphone permission granted');
-    } catch (e) {
-      warn(TAG, 'Microphone permission unavailable', e);
+    if (askForMic) {
+      try {
+        await this.client.requestPermission('microphone');
+      } catch (e) {
+        warn(TAG, 'Microphone permission request errored', e);
+      }
+    } else if (settings.recordMic) {
+      log(TAG, `Skipping mic permission request — OS status is "${initialMicStatus}"`);
     }
     try {
       await this.client.requestPermission('screen-capture');
@@ -217,6 +231,14 @@ export class CaptureService {
       warn(TAG, 'Screen capture permission unavailable', e);
     }
     log(TAG, 'Permissions complete, binary should be running');
+
+    // Final source-of-truth check after the prompt has resolved. The SDK's
+    // requestPermission resolves even when the user denies the macOS prompt,
+    // so it isn't a reliable signal — treat anything other than "granted" as
+    // a soft skip and continue recording without mic.
+    const micGranted = process.platform !== 'darwin' ||
+      systemPreferences.getMediaAccessStatus('microphone') === 'granted';
+    log(TAG, `Microphone permission status: ${micGranted ? 'granted' : 'not granted (skipping mic channel)'}`);
 
     // 5. Discover channels
     const channels = await this.client.listChannels();
@@ -229,7 +251,7 @@ export class CaptureService {
 
     const captureChannels: ChannelConfig[] = [];
 
-    if (settings.recordMic) {
+    if (settings.recordMic && micGranted) {
       const mic = channels.mics.default;
       if (mic) {
         captureChannels.push({
@@ -242,6 +264,8 @@ export class CaptureService {
       } else {
         warn(TAG, 'No microphone channel found in available channels');
       }
+    } else if (settings.recordMic && !micGranted) {
+      warn(TAG, 'Mic recording requested but OS permission not granted — recording without microphone');
     }
 
     if (settings.recordScreen) {
